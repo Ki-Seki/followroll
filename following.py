@@ -27,8 +27,9 @@ account. The page itself carries only the newest posts of each list, so that
 it opens quickly however long the list has grown; the older ones go into a
 file beside it, which the page fetches once it is up. The next run reads
 following.json and state.json back from the published site: someone known
-to have no blog is left alone for a month, a known feed is asked only whether
-it has changed, and older posts keep the counts they had.
+to have no blog is left alone for a while (a week if the owner follows them,
+a month if not), a known feed is asked only whether it has changed, and older
+posts keep the counts they had.
 
 A repost is an open discussion the owner started in their own copy of this
 repository (the page's repost button fills it in). The run publishes them as
@@ -90,7 +91,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
 HERE = Path(__file__).resolve().parent
-VERSION = "1.4.1"                 # goes up with every release
+VERSION = "1.4.2"                 # goes up with every release
 UPSTREAM = "Ki-Seki/followroll"   # where the releases are published
 API_URL = "https://api.github.com/graphql"
 USER_AGENT = f"Mozilla/5.0 (compatible; followroll/{VERSION}; +https://github.com/{UPSTREAM})"
@@ -142,8 +143,9 @@ def fetch(url, validators=None, limit=MAX_BYTES):
     """Returns (status, final URL, bytes, validators).
 
     status is "ok", "same" (unchanged since the validators were issued),
-    "gone" (the server says there is nothing here) or "fail" (no usable
-    answer, one longer than `limit` bytes included)."""
+    "gone" (the server says there is nothing here), "refused" (the server is
+    there and will not show this page) or "fail" (no usable answer, one
+    longer than `limit` bytes included)."""
     headers = {"User-Agent": USER_AGENT, "Accept": ACCEPT}
     if validators and validators.get("etag"):
         headers["If-None-Match"] = validators["etag"]
@@ -157,7 +159,7 @@ def fetch(url, validators=None, limit=MAX_BYTES):
             fresh = {"etag": response.headers.get("ETag"), "modified": response.headers.get("Last-Modified")}
             return "ok", response.geturl(), body, fresh
     except urllib.error.HTTPError as error:
-        status = "same" if error.code == 304 else "gone" if error.code in (404, 410) else "fail"
+        status = {304: "same", 404: "gone", 410: "gone", 401: "refused", 403: "refused"}.get(error.code, "fail")
         return status, url, b"", None
     except Exception:
         return "fail", url, b"", None
@@ -526,10 +528,13 @@ def find_feed(site):
     it answered and has no feed; ELSEWHERE means the link leads on to an
     account on someone else's platform."""
     status, base, body, _ = fetch(site)
-    if status != "ok":
+    if status not in ("ok", "refused"):
         return False if status == "gone" else None
     if is_platform(base):
         return ELSEWHERE
+    # A site that keeps its front page from programs often leaves its feed
+    # open, a feed being made for them. The page then counts as saying
+    # nothing, and the usual paths are tried all the same.
     home = text_of(body)
     tags = Tags(home)
     # Then the usual paths at the site root, except on shared hosts
@@ -552,7 +557,7 @@ def find_feed(site):
             if feed:
                 return feed[0], feed[1], home, feed[2], feed[3], base
         break
-    return False
+    return False if status == "ok" else None   # the page not shown might have named a feed
 
 
 # ------------------------------------------------------------ comments
@@ -835,6 +840,13 @@ def squash(text):
     return re.sub(r"[\W_]+", "", (text or "").lower())
 
 
+def weight(name):
+    """How much of a name there is to compare: its length, with a Chinese,
+    Japanese or Korean character counting twice. Two of those make a full
+    name, where two Latin letters make initials."""
+    return len(name) + len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", name))
+
+
 def belongs(page, feed):
     """Whether a feed is this page's own rather than that of the whole host
     the page sits on: medium.com/@them and medium.com/feed/@them, but not
@@ -862,7 +874,7 @@ def is_own_site(person, site, page, home, authors, feed):
         return True
     # The feed names them, and nobody else, as its author. A feed with several
     # authors is a team's or a company's blog.
-    if len(name) >= 4 and authors and all(name in author or (len(author) >= 4 and author in name) for author in authors):
+    if weight(name) >= 4 and authors and all(name in author or (weight(author) >= 4 and author in name) for author in authors):
         return True
     # Their own corner of a host they share, with a feed of its own: dev.to/them
     own = belongs(page, feed)
@@ -880,7 +892,7 @@ def is_own_site(person, site, page, home, authors, feed):
         status, _, body, _ = fetch(urljoin(page, "/"))
         if status == "ok" and back.search(text_of(body).lower()):
             return True
-        if status == "fail":
+        if status in ("fail", "refused"):
             return None
     # Their Pages repository's CNAME points at the site
     repo = repository(login, f"{login}.github.io", 'object(expression:"HEAD:CNAME"){... on Blob{text}}')
@@ -911,12 +923,14 @@ KEEP_DOWN = 14 * 86400   # how long a blog that can't be read stays on the list
 FORGET = 90 * 86400      # how long an account not looked at stays remembered
 
 
-def patience(key, definite):
-    """Seconds before an account without a blog is looked at again: about a
-    month when the answer was definite, a few days when its site was just not
-    answering. Spread out by name, so they don't all come due on one day."""
+def patience(key, definite, followed):
+    """Seconds before an account without a blog is looked at again: a few days
+    when its site was just not answering; when the answer was definite, about
+    a week for someone the owner follows and about a month for anyone else.
+    Spread out by name, so they don't all come due on one day."""
     spread = zlib.crc32(key.encode())
-    return ((30 + spread % 10) if definite else (2 + spread % 3)) * 86400
+    days = (2 + spread % 3) if not definite else (6 + spread % 3) if followed else (30 + spread % 10)
+    return days * 86400
 
 
 def new_blog(person, site, feed, posts, earlier):
@@ -1062,7 +1076,9 @@ def revisit(person, known, full):
 def blog_of(person, full=True):
     """The person's blog with its recent posts, or None.
 
-    `full` asks for a whole page of posts rather than the few Discover shows."""
+    `full` is for the accounts the owner follows themself: counts for a whole
+    page of posts where Discover has them for a few, and a closer watch on
+    the ones without a blog."""
     key = person["login"].lower()
     website = (person.get("websiteUrl") or "").strip()
     known = OLD.get(key)
@@ -1074,7 +1090,10 @@ def blog_of(person, full=True):
                 blog = revisit(person, known, full)
                 if blog:
                     return blog
-        elif time.time() - known["checked"] < patience(key, known.get("definite", True)):
+        # "No blog" stands for a while. Not for someone followed since it was
+        # said, though: they are looked at again at once.
+        elif ((known.get("followed") or not full)
+              and time.time() - known["checked"] < patience(key, known.get("definite", True), full)):
             NEW[key] = known
             return None
     answered, not_theirs = False, False
@@ -1127,7 +1146,7 @@ def blog_of(person, full=True):
             kept.pop("via", None), kept.pop("via_count", None)
             return kept
         return None
-    NEW[key] = {"website": website, "checked": int(time.time()), "feed": None, "definite": answered}
+    NEW[key] = {"website": website, "checked": int(time.time()), "feed": None, "definite": answered, "followed": full}
     return None
 
 

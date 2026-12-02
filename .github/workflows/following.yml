@@ -3,11 +3,12 @@ name: Following
 run-name: ${{ github.event_name == 'discussion' && format('Repost {0}', github.event.action) || '' }}
 
 on:
-  # Every three hours, at minute 23, on hours few other schedules use: 1, 4,
-  # 7 … 22 UTC. GitHub starts a scheduled run late when it is busy and drops
-  # some altogether: of four a day at 0, 6, 12 and 18, about two took place.
+  # Once a day, asked for at 19:23 UTC. GitHub starts scheduled runs late, in
+  # some repositories by many hours. Measured there over two weeks, a run asked
+  # for at this hour waited five to six hours, one asked for in the UTC morning
+  # nine.
   schedule:
-    - cron: "23 1-22/3 * * *"
+    - cron: "23 19 * * *"
   workflow_dispatch:
   push:
     branches:
